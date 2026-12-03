@@ -1,0 +1,17 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "theme": "opencode",
+  "share": "disabled",
+  "provider": {
+    "litellm": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "LiteLLM Gateway (локальный)",
+      "options": {
+        "baseURL": "http://litellm:4000/v1",
+        "apiKey": "__OPENCODE_API_KEY__"
+      },
+      "models": {}
+    }
+  },
+  "mcp": {}
+}

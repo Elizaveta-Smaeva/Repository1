@@ -1,0 +1,283 @@
+# =============================================================================
+# llm-stack — расширяемая локальная инфраструктура:
+#   OpenCode (агент) + LiteLLM (шлюз / MCP Gateway) + vLLM (инференс)
+#   + контейнер весов модели + MCP-серверы + служба автообнаружения (discovery)
+#
+# Подключение новых компонентов — Plug and Play:
+#   достаточно запустить контейнер с метками llm-stack.* (см. docs/ADDING-COMPONENTS.md)
+#   — discovery сам обнаружит, проверит доступность и зарегистрирует его в LiteLLM.
+#
+# Порядок запуска не важен: discovery периодически и по событиям Docker
+# приводит систему к целевому состоянию (reconcile-цикл).
+#
+# Профили инференса:
+#   по умолчанию — vllm-cpu (официальный CPU-образ vLLM)
+#   gpu — vllm (образ для NVIDIA GPU): запуск через COMPOSE_PROFILES=gpu
+#         или `docker compose --profile gpu --profile cpu up -d` нельзя совмещать
+#         (два инференса одного сервиса); используйте: COMPOSE_PROFILES=gpu docker compose up -d
+#   test — mock-openai (OpenAI-совместимый мок для проверки discovery без модели)
+# =============================================================================
+
+name: llm-stack
+
+networks:
+  default:
+    name: llm-stack-net
+    driver: bridge
+
+volumes:
+  models:            # веса языковых моделей (общий volume между model-* и vllm)
+  runtime-config:    # генерируемые discovery-конфиги (litellm.yaml, opencode.json, registry.json)
+  workspace:         # песочница для MCP-сервера работы с файлами
+  opencode-data:     # сессии/состояние OpenCode между перезапусками
+  vllm-cache:        # кэш компиляции vLLM (ускоряет повторный старт инференса)
+  pg-data:           # БД LiteLLM: зарегистрированные модели, ключи, бюджеты, логи
+
+services:
+  # ---------------------------------------------------------------------------
+  # Служба обнаружения и регистрации (Service Discovery)
+  # ---------------------------------------------------------------------------
+  discovery:
+    build: ./discovery
+    container_name: llm-stack-discovery
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock   # события Docker + restart litellm
+      - ./config:/base:ro                           # базовые шаблоны конфигов
+      - runtime-config:/out                         # сгенерированные конфиги
+    environment:
+      LITELLM_URL: http://litellm:4000
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      OPENCODE_API_KEY: ${LITELLM_MASTER_KEY}
+      LITELLM_CONTAINER_NAME: llm-stack-litellm
+      DOCKER_NETWORK: llm-stack-net
+      RECONCILE_INTERVAL_SEC: "10"
+      HEALTH_TIMEOUT_SEC: "300"
+      MODEL_RPM_LIMIT: "60"
+      LOG_LEVEL: INFO
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL — хранилище LiteLLM: зарегистрированные модели, виртуальные
+  # ключи и права доступа, бюджеты (лимиты запросов/токенов), журнал событий.
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: llm-stack-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: litellm
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ---------------------------------------------------------------------------
+  # LiteLLM — центральный шлюз: единый OpenAI-совместимый API + MCP Gateway.
+  # Наружу открыт только этот порт (и только на localhost).
+  # ---------------------------------------------------------------------------
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    container_name: llm-stack-litellm
+    restart: unless-stopped
+    command: ["--config", "/app/generated/litellm.yaml", "--host", "0.0.0.0", "--port", "4000"]
+    ports:
+      - "127.0.0.1:4000:4000"     # наружу только локально; уберите префикс "127.0.0.1:" для LAN
+    volumes:
+      - runtime-config:/app/generated
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      LITELLM_SALT_KEY: ${LITELLM_SALT_KEY}
+      LITELLM_LOG: INFO           # журналирование запросов и ошибок
+      STORE_MODEL_IN_DB: "True"   # модели/ключи/бюджеты хранятся в БД
+      DATABASE_URL: postgresql://litellm:${POSTGRES_PASSWORD}@postgres:5432/litellm
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:4000/health/liveliness')\""]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+
+  # ---------------------------------------------------------------------------
+  # Контейнер с весами модели (llm-stack.role=model). Скачивает веса один раз
+  # в общий volume `models`, после чего продолжает работать как хранилище.
+  # Инференс выполняет vLLM (см. ниже) — модель и вычисления разделены.
+  # ---------------------------------------------------------------------------
+  model-qwen:
+    build: ./model
+    container_name: llm-stack-model-qwen
+    restart: unless-stopped
+    volumes:
+      - models:/models
+    environment:
+      MODEL_REPO: ${MODEL_REPO:-Qwen/Qwen2.5-3B-Instruct}
+      MODEL_DIR: /models/${MODEL_NAME:-qwen2.5-3b}
+      MARKER_FILE: /models/.ready-${MODEL_NAME:-qwen2.5-3b}
+      # Опционально: зеркало Hugging Face, если прямой доступ закрыт
+      HF_ENDPOINT: ${HF_ENDPOINT:-}
+    labels:
+      llm-stack.role: "model"       # хранилище весов — не регистрируется как сервис
+      llm-stack.model-name: ${MODEL_NAME:-qwen2.5-3b}
+
+  # ---------------------------------------------------------------------------
+  # vLLM — сервис инференса на CPU (llm-stack.role=inference).
+  # Официальный CPU-образ vLLM. Ждёт появления весов в volume, обслуживает
+  # модель через OpenAI-совместимый API; список моделей discovery берёт
+  # из /v1/models — регистрация полностью автоматическая.
+  # Тюнинг под 12 ядер / 14 ГБ RAM: 1 ядро reserved, KV-cache 3 ГиБ.
+  # ---------------------------------------------------------------------------
+  vllm-cpu:
+    image: vllm/vllm-openai-cpu:latest-x86_64
+    container_name: llm-stack-vllm-cpu
+    restart: unless-stopped
+    entrypoint: ["bash", "-c"]
+    command:
+      - |
+        set -e
+        MARKER="$${MARKER_FILE}"
+        MODEL_PATH="/models/${MODEL_NAME}"
+        echo "[vllm-cpu] ожидание весов ($${MARKER})..."
+        for i in $$(seq 1 720); do
+          [ -f "$${MARKER}" ] && break
+          sleep 5
+        done
+        [ -f "$${MARKER}" ] || { echo "[vllm-cpu] веса не появились — выход"; exit 1; }
+        echo "[vllm-cpu] старт: $${MODEL_PATH} (name=${MODEL_NAME})"
+        exec python3 -m vllm.entrypoints.openai.api_server \
+          --model "$${MODEL_PATH}" \
+          --served-model-name ${MODEL_NAME} \
+          --host 0.0.0.0 --port 8000 \
+          --dtype bfloat16 \
+          --max-model-len 4096 \
+          --max-num-seqs 16 \
+          --enable-auto-tool-choice --tool-call-parser hermes
+    volumes:
+      - models:/models
+      - vllm-cache:/root/.cache/vllm    # кэш AOT/JIT-компиляции — быстрые рестарты vLLM
+    environment:
+      MODEL_REPO: ${MODEL_REPO:-Qwen/Qwen2.5-3B-Instruct}
+      MARKER_FILE: /models/.ready-${MODEL_NAME:-qwen2.5-3b}
+      VLLM_CPU_KVCACHE_SPACE: "${VLLM_CPU_KVCACHE_SPACE:-2}"     # ГиБ под KV-кэш
+      VLLM_CPU_OMP_THREADS_BIND: "${VLLM_CPU_OMP_THREADS_BIND:-0-10}"  # 1 ядро — резерв под фронтенд
+      VLLM_ENABLE_V1_MULTIPROCESSING: "0"   # однопроцессный EngineCore — обходит deadlock shm-канала CPU-воркера
+      # Если NUMA-предупреждения мешают: раскомментируйте
+      # security_opt: ["seccomp=unconfined"]
+    shm_size: "1gb"
+    cap_add:
+      - SYS_NICE                                  # снимает EPERM на NUMA-syscalls в Docker
+    labels:
+      llm-stack.role: "inference"
+      llm-stack.port: "8000"
+      llm-stack.name: "vllm-cpu"
+
+  # ---------------------------------------------------------------------------
+  # vLLM — сервис инференса на NVIDIA GPU (профиль "gpu").
+  # Включение:  COMPOSE_PROFILES=gpu docker compose up -d
+  # (vllm-cpu при этом автоматически исключается из профиля.)
+  # Требуется NVIDIA GPU и nvidia-container-toolkit.
+  # ---------------------------------------------------------------------------
+  vllm:
+    image: vllm/vllm-openai:v0.10.1.1
+    container_name: llm-stack-vllm
+    restart: unless-stopped
+    profiles: ["gpu"]
+    entrypoint: ["bash", "-c"]
+    command:
+      - |
+        set -e
+        MODEL_PATH="/models/${MODEL_NAME}"
+        for i in $$(seq 1 720); do
+          [ -f "$${MARKER_FILE}" ] && break
+          echo "[vllm] ожидание весов ($${MARKER_FILE})..."
+          sleep 5
+        done
+        [ -f "$${MARKER_FILE}" ] || { echo "[vllm] веса не появились — выход"; exit 1; }
+        echo "[vllm] старт: $${MODEL_PATH} (name=${MODEL_NAME})"
+        exec python3 -m vllm.entrypoints.openai.api_server \
+          --model "$${MODEL_PATH}" \
+          --served-model-name ${MODEL_NAME} \
+          --host 0.0.0.0 --port 8000 \
+          --max-model-len 4096 \
+          --enable-auto-tool-choice --tool-call-parser hermes
+    volumes:
+      - models:/models
+    environment:
+      MODEL_REPO: ${MODEL_REPO:-Qwen/Qwen2.5-3B-Instruct}
+      MARKER_FILE: /models/.ready-${MODEL_NAME:-qwen2.5-3b}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: ["gpu"]
+    labels:
+      llm-stack.role: "inference"
+      llm-stack.port: "8000"
+      llm-stack.name: "vllm"
+
+  # ---------------------------------------------------------------------------
+  # MCP-сервер №1: математические вычисления (llm-stack.role=mcp)
+  # ---------------------------------------------------------------------------
+  mcp-math:
+    build: ./mcp/math
+    container_name: llm-stack-mcp-math
+    restart: unless-stopped
+    labels:
+      llm-stack.role: "mcp"
+      llm-stack.port: "9090"
+      llm-stack.name: "math"
+      # необязательно: ограничить, какие инструменты разрешены агенту
+      # (имена даёт LiteLLM с префиксом имени сервера, см. docker logs litellm)
+      # llm-stack.allowed-tools: "math-calc_add,math-calc_multiply"
+
+  # ---------------------------------------------------------------------------
+  # MCP-сервер №2: работа с файлами в изолированной песочнице (role=mcp)
+  # ---------------------------------------------------------------------------
+  mcp-files:
+    build: ./mcp/files
+    container_name: llm-stack-mcp-files
+    restart: unless-stopped
+    volumes:
+      - workspace:/data
+    labels:
+      llm-stack.role: "mcp"
+      llm-stack.port: "9091"
+      llm-stack.name: "files"
+
+  # ---------------------------------------------------------------------------
+  # OpenCode — пользовательский ИИ-агент.
+  # Конфиг (провайдер LiteLLM + список моделей + MCP-инструменты) генерируется
+  # discovery. Запуск:  docker compose run --rm opencode
+  # ---------------------------------------------------------------------------
+  opencode:
+    build: ./opencode
+    container_name: llm-stack-opencode
+    profiles: ["agent"]          # запускается интерактивно: docker compose run --rm opencode
+    init: true
+    volumes:
+      - runtime-config:/config-src:ro
+      - opencode-data:/root/.local/share/opencode
+    environment:
+      OPENCODE_CONFIG: /config-src/opencode.json
+    stdin_open: true
+    tty: true
+    command: ["opencode"]
+
+  # ---------------------------------------------------------------------------
+  # Тестовый мок инференса (OpenAI-совместимый) — проверка discovery/LiteLLM
+  # на машине без загруженной модели. Профиль test.
+  # ---------------------------------------------------------------------------
+  mock-openai:
+    build: ./test/mock-openai
+    container_name: llm-stack-mock-openai
+    restart: unless-stopped
+    profiles: ["test"]
+    labels:
+      llm-stack.role: "inference"
+      llm-stack.port: "8000"
+      llm-stack.name: "mock"
