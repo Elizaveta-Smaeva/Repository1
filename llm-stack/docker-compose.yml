@@ -27,6 +27,7 @@ networks:
 
 volumes:
   models:            # веса языковых моделей (общий volume между model-* и vllm)
+  discovery-backups: # снимки состояния Discovery
   runtime-config:    # генерируемые discovery-конфиги (litellm.yaml, opencode.json, registry.json)
   workspace:         # песочница для MCP-сервера работы с файлами
   opencode-data:     # сессии/состояние OpenCode между перезапусками
@@ -45,13 +46,21 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock   # события Docker + restart litellm
       - ./config:/base:ro                           # базовые шаблоны конфигов
       - runtime-config:/out                         # сгенерированные конфиги
+      - discovery-backups:/backups
     environment:
       LITELLM_URL: http://litellm:4000
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
-      OPENCODE_API_KEY: ${LITELLM_MASTER_KEY}
+      OPENCODE_API_KEY: ${OPENCODE_API_KEY:-${LITELLM_MASTER_KEY}}
       LITELLM_CONTAINER_NAME: llm-stack-litellm
       DOCKER_NETWORK: llm-stack-net
-      RECONCILE_INTERVAL_SEC: "10"
+      DISCOVERY_DB_HOST: postgres
+      DISCOVERY_DB_NAME: litellm
+      DISCOVERY_DB_USER: litellm
+      DISCOVERY_DB_PASSWORD: ${POSTGRES_PASSWORD}
+      STATISTICS_INTERVAL_SEC: "${STATISTICS_INTERVAL_SEC:-300}"
+      BACKUP_INTERVAL_SEC: "${BACKUP_INTERVAL_SEC:-900}"
+      BACKUP_KEEP: "${BACKUP_KEEP:-96}"
+      RECONCILE_INTERVAL_SEC: "${RECONCILE_INTERVAL_SEC:-10}"
       HEALTH_TIMEOUT_SEC: "300"
       MODEL_RPM_LIMIT: "60"
       LOG_LEVEL: INFO
@@ -264,6 +273,7 @@ services:
       - opencode-data:/root/.local/share/opencode
     environment:
       OPENCODE_CONFIG: /config-src/opencode.json
+      OPENCODE_API_KEY: ${OPENCODE_API_KEY:-${LITELLM_MASTER_KEY}}
     stdin_open: true
     tty: true
     command: ["opencode"]

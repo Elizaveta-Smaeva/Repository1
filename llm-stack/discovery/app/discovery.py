@@ -23,6 +23,7 @@
 # =============================================================================
 
 import hashlib
+import asyncio
 import json
 import logging
 import os
@@ -34,6 +35,9 @@ from typing import Any
 import docker
 import requests
 import yaml
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
+from state_store import StateStore, durable_write, fingerprint
 
 # ----------------------------------------------------------------------------
 # Конфигурация из окружения
@@ -55,6 +59,11 @@ BASE_LITELLM_CONFIG = "/base/litellm-base.yaml"
 BASE_OPENCODE_CONFIG = "/base/opencode-base.json"
 
 LOG = logging.getLogger("discovery")
+STORE = StateStore()
+STATISTICS_INTERVAL = max(60, int(os.environ.get("STATISTICS_INTERVAL_SEC", "300")))
+BACKUP_INTERVAL = max(60, int(os.environ.get("BACKUP_INTERVAL_SEC", "900")))
+BACKUP_KEEP = max(1, int(os.environ.get("BACKUP_KEEP", "96")))
+BACKUP_DIR = "/backups"
 
 # ----------------------------------------------------------------------------
 # Вспомогательные функции
@@ -70,10 +79,7 @@ def file_hash(path: str) -> str | None:
 
 
 def atomic_write(path: str, data: str) -> None:
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        f.write(data)
-    os.replace(tmp, path)
+    durable_write(path, data, mode=0o644)
 
 
 def deep_merge(base: dict, override: dict) -> dict:
@@ -109,7 +115,7 @@ def http_ok(url: str, timeout: float = 3.0) -> bool:
 
 def scan_containers(dcli: docker.DockerClient) -> list[dict[str, Any]]:
     services = []
-    for c in dcli.containers.list(all=True):
+    for c in dcli.containers.list(all=False):
         try:
             labels = c.labels or {}
         except docker.errors.NotFound:
@@ -158,6 +164,22 @@ def scan_containers(dcli: docker.DockerClient) -> list[dict[str, Any]]:
     return services
 
 
+async def _list_mcp_tools(url, headers=None):
+    async with streamablehttp_client(url, headers=headers) as (read, write, _):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            result = await session.list_tools()
+            names = [tool.name for tool in result.tools]
+            while result.nextCursor:
+                result = await session.list_tools(cursor=result.nextCursor)
+                names.extend(tool.name for tool in result.tools)
+            return sorted(set(names))
+
+
+def mcp_tools(url, headers=None):
+    return asyncio.run(asyncio.wait_for(_list_mcp_tools(url, headers), timeout=12))
+
+
 def probe_service(svc: dict[str, Any]) -> None:
     """Проверка доступности сервиса и, для инференса, получение списка моделей."""
     if svc["role"] == "inference":
@@ -171,25 +193,14 @@ def probe_service(svc: dict[str, Any]) -> None:
         except (requests.RequestException, ValueError):
             pass
     elif svc["role"] == "mcp":
-        # MCP streamable-http отвечает на любой HTTP-запрос портом; достаточно TCP
-        svc["ready"] = tcp_ready(svc["host"], svc["port"])
+        try:
+            svc["tools"] = mcp_tools(f"http://{svc['host']}:{svc['port']}/mcp")
+            svc["ready"] = True
+        except Exception as exc:
+            LOG.warning("MCP %s: %s", svc["container"], type(exc).__name__)
 
 
-def wait_ready(services: list[dict[str, Any]]) -> None:
-    deadline = time.time() + HEALTH_TIMEOUT
-    while time.time() < deadline:
-        pending = [s for s in services if not s.get("ready")]
-        if not pending:
-            return
-        for s in pending:
-            probe_service(s)
-        pending = [s for s in services if not s.get("ready")]
-        if not pending:
-            return
-        time.sleep(3)
-    for s in services:
-        if not s.get("ready"):
-            LOG.warning("Сервис %s (role=%s) не стал доступен за %s c", s["container"], s["role"], HEALTH_TIMEOUT)
+
 
 
 # ----------------------------------------------------------------------------
@@ -197,12 +208,7 @@ def wait_ready(services: list[dict[str, Any]]) -> None:
 # ----------------------------------------------------------------------------
 
 
-def load_registry() -> dict[str, Any]:
-    try:
-        with open(REGISTRY_FILE) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {"models": {}, "mcp": {}}
+
 
 
 def save_registry(reg: dict[str, Any]) -> None:
@@ -338,50 +344,100 @@ def build_litellm_config(reg: dict[str, Any]) -> dict[str, Any]:
     return deep_merge(cfg, override)
 
 
-_last_mcp_snapshot: dict | None = None
+def gateway_ready(timeout=60):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if litellm_alive():
+            return True
+        time.sleep(2)
+    return False
 
 
-def sync_litellm_config(reg: dict[str, Any], restart_needed: bool = False) -> None:
-    """
-    Перегенерирует конфиг LiteLLM при изменении реестра.
-    Добавление моделей работает без перезапуска (Admin API), поэтому рестарт
-    нужен при изменении НАБОРА MCP-серверов или ОТКЛЮЧЕНИИ модели.
-    """
-    global _last_mcp_snapshot
+def restart_litellm():
+    client = docker.from_env()
+    try:
+        client.containers.get(LITELLM_CONTAINER_NAME).restart(timeout=10)
+    finally:
+        client.close()
+
+
+def verify_gateway(reg):
+    response = litellm_api('GET', '/v1/models')
+    if response is None or response.status_code != 200:
+        raise RuntimeError('models API unavailable')
+    available = {m['id'] for m in response.json().get('data', [])}
+    if not set(reg['models']).issubset(available):
+        raise RuntimeError('models missing')
+    headers = {'x-litellm-api-key': f'Bearer {LITELLM_KEY}'}
+    for name, info in reg['mcp'].items():
+        tools = mcp_tools(f'{LITELLM_URL}/{name}/mcp', headers)
+        expected = info.get('tools', [])
+        allowed = info.get('allowed_tools', [])
+        if allowed:
+            expected = [t for t in expected if t in allowed or f'{name}-{t}' in allowed]
+        if expected and not all(any(actual == t or actual.endswith('-' + t)
+                                    for actual in tools) for t in expected):
+            raise RuntimeError('MCP tools missing: ' + name)
+
+
+def apply_configuration(reg, version, applied, pending):
     cfg = build_litellm_config(reg)
-    current_mcp = cfg.get("mcp_servers", {})
-    mcp_changed = _last_mcp_snapshot is not None and current_mcp != _last_mcp_snapshot
-    _last_mcp_snapshot = current_mcp
-
     text = yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True)
+    gateway_hash = fingerprint(cfg.get('mcp_servers', {}))
+    old_text = applied.get('litellm_yaml') if applied else None
+    changed = not applied or applied.get('gateway_hash') != gateway_hash or bool(pending)
+    # При сбое в середине применения шлюз мог загрузить нерабочий YAML.
+    # Если известна последняя подтверждённая версия, восстановим её перед retry.
+    if applied and not litellm_alive():
+        if pending or not os.path.exists(LITELLM_CONFIG_FILE):
+            if not gateway_ready(timeout=20):
+                atomic_write(LITELLM_CONFIG_FILE, old_text)
+                restart_litellm()
+                if not gateway_ready():
+                    raise RuntimeError('gateway recovery failed')
+                STORE.failure('rollback', 'gateway_unavailable')
+        raise RuntimeError('gateway recovering; desired state retained')
+    if changed:
+        if pending and pending.get('gateway_hash') == gateway_hash and time.time() - pending.get('attempt_at', 0) < 30 and litellm_alive():
+            raise RuntimeError('retry backoff; desired state retained')
+        # Запись намерения ДО изменения файлов, переживает SIGKILL.
+        STORE.begin(version, gateway_hash)
     if file_hash(LITELLM_CONFIG_FILE) != hashlib.sha256(text.encode()).hexdigest():
         atomic_write(LITELLM_CONFIG_FILE, text)
-        LOG.info("Конфиг LiteLLM обновлён (%s)", LITELLM_CONFIG_FILE)
-
-    if mcp_changed or restart_needed:
-        restart_litellm()
-    else:
-        LOG.debug("Конфиг LiteLLM без изменений")
-
-
-def restart_litellm() -> None:
+    if not litellm_alive():
+        raise RuntimeError('gateway not ready; desired state retained')
     try:
-        dcli = docker.from_env()
-        for c in dcli.containers.list(all=True, filters={"name": LITELLM_CONTAINER_NAME}):
-            if c.name.lstrip("/") == LITELLM_CONTAINER_NAME:
-                LOG.info("Перезапуск контейнера %s для применения конфига MCP", c.name)
-                c.restart(timeout=10)
-                return
-        LOG.warning("Контейнер %s не найден — не перезапускается", LITELLM_CONTAINER_NAME)
-    except docker.errors.DockerException as e:
-        LOG.warning("Не удалось перезапустить LiteLLM: %s", e)
+        if changed:
+            restart_litellm()
+            if not gateway_ready():
+                raise RuntimeError('gateway restart failed')
+        sync_models(reg['models'])
+        verify_gateway(reg)
+        sync_opencode_config(reg)
+        save_registry(reg)
+        STORE.mark_applied(version, reg, gateway_hash, text)
+    except Exception:
+        # Best-effort откат YAML, а не распределённая транзакция.
+        if changed and old_text is not None:
+            try:
+                atomic_write(LITELLM_CONFIG_FILE, old_text)
+                restart_litellm()
+                if not gateway_ready():
+                    raise RuntimeError('rollback health check failed')
+                if 'registry' in applied:
+                    sync_opencode_config(applied['registry'])
+                    save_registry(applied['registry'])
+                STORE.failure('rollback', 'apply_failed')
+            except Exception:
+                LOG.exception('Не удалось восстановить конфигурацию LiteLLM')
+        raise
 
 
 def build_opencode_config(reg: dict[str, Any]) -> dict[str, Any]:
     with open(BASE_OPENCODE_CONFIG) as f:
         cfg = json.load(f)
 
-    cfg["provider"]["litellm"]["options"]["apiKey"] = OPENCODE_API_KEY
+    cfg["provider"]["litellm"]["options"]["apiKey"] = "{env:OPENCODE_API_KEY}"
     cfg["provider"]["litellm"]["models"] = {
         name: {"name": name} for name in sorted(reg.get("models", {}))
     }
@@ -391,9 +447,9 @@ def build_opencode_config(reg: dict[str, Any]) -> dict[str, Any]:
         mcp[name] = {
             "type": "remote",
             # MCP-шлюз LiteLLM: инструменты доступны через единый шлюз
-            # ( LiteLLM предоставляет per-server endpoint /mcp/<server> )
-            "url": f"{LITELLM_URL}/mcp/{name}",
-            "headers": {"x-litellm-api-key": f"Bearer {OPENCODE_API_KEY}"},
+            # ( LiteLLM предоставляет per-server endpoint /<server>/mcp )
+            "url": f"{LITELLM_URL}/{name}/mcp",
+            "headers": {"x-litellm-api-key": "Bearer {env:OPENCODE_API_KEY}"},
             "enabled": True,
         }
     cfg["mcp"] = mcp
@@ -430,10 +486,14 @@ def reconcile(trigger: str = "timer") -> None:
         mcp = [s for s in services if s["role"] == "mcp"]
         models_storage = [s for s in services if s["role"] == "model"]
 
-        wait_ready(inf + mcp)
+        # Один проход: ожидание медленного инференса не задерживает MCP на 300 с.
+        for service in inf + mcp:
+            probe_service(service)
 
         # --- построение целевого состояния ---
-        reg = load_registry()
+        STORE.initialize()
+        previous = STORE.previous_desired()
+        reg = {"models": {}, "mcp": {}}
         desired_models: dict[str, dict[str, Any]] = {}
         for s in inf:
             if not s["ready"]:
@@ -454,27 +514,57 @@ def reconcile(trigger: str = "timer") -> None:
                 "url": f"http://{s['host']}:{s['port']}/mcp",
                 "allowed_tools": s.get("allowed_tools", []),
                 "container": s["container"],
+                "tools": s.get("tools", []),
             }
+
+        # Недоступный, но ещё запущенный сервис не удаляем из реестра
+        # из-за одной неудачной проверки. Observed при этом покажет ready=false.
+        for service in inf:
+            if service["ready"]:
+                continue
+            base = f"http://{service['host']}:{service['port']}/v1"
+            for name, info in previous.get("models", {}).items():
+                if base in info["api_bases"] and service["container"] in info["served_by"]:
+                    entry = desired_models.setdefault(name, {"api_bases": [], "served_by": []})
+                    if base not in entry["api_bases"]:
+                        entry["api_bases"].append(base)
+                    if service["container"] not in entry["served_by"]:
+                        entry["served_by"].append(service["container"])
+        for service in mcp:
+            if service["ready"]:
+                continue
+            old = previous.get("mcp", {}).get(service["name"])
+            if old and old["container"] == service["container"] and old["url"] == f"http://{service['host']}:{service['port']}/mcp":
+                desired_mcp[service["name"]] = dict(old, allowed_tools=service["allowed_tools"])
 
         reg["models"] = desired_models
         reg["mcp"] = desired_mcp
         reg["model_storage"] = [s["name"] for s in models_storage]
-        save_registry(reg)
+        # Стабильный порядок исключает новые версии только из-за порядка Docker API.
+        for info in desired_models.values():
+            info["api_bases"].sort()
+            info["served_by"].sort()
+        reg["model_storage"].sort()
+        observed = [{"container": s["container"], "role": s["role"],
+                     "ready": s.get("ready"), "models": s.get("models", []),
+                     "tools": s.get("tools", [])} for s in services]
+        # При недоступной БД не изменяем действующие конфиги.
+        version, applied, pending = STORE.observe(observed, reg)
 
         LOG.info(
             "reconcile(%s): инференс=%d (моделей %d), MCP=%d, хранилищ весов=%d",
             trigger, len(inf), sum(len(i["models"]) for i in inf), len(desired_mcp), len(models_storage),
         )
 
-        # --- регистрация/удаление моделей через Admin API (без перезапуска);
-        #     вызывается всегда: пустой список = все модели отключены ---
-        sync_models(desired_models)
-
-        # --- конфиги: litellm (model_list+mcp) и opencode ---
-        sync_litellm_config(reg)
-        sync_opencode_config(reg)
-    except Exception:
+        apply_configuration(reg, version, applied, pending)
+    except Exception as exc:
         LOG.exception("Ошибка в цикле reconcile")
+        try:
+            STORE.failure("reconcile_error", type(exc).__name__)
+        except Exception:
+            LOG.warning("БД недоступна: событие осталось в Docker logs")
+
+
     finally:
         lock.release()
 
@@ -487,6 +577,9 @@ def reconcile(trigger: str = "timer") -> None:
 def event_loop() -> None:
     while True:
         try:
+            if docker_client is None:
+                time.sleep(5)
+                continue
             for ev in docker_client.events(decode=True, filters={"type": "container"}):
                 action = ev.get("Action", "")
                 # реагируем на ключевые события жизненного цикла
@@ -503,6 +596,23 @@ def timer_loop() -> None:
         reconcile("timer")
 
 
+def maintenance_loop():
+    stats_due = backup_due = 0.0
+    while True:
+        now = time.monotonic()
+        try:
+            STORE.initialize()
+            if now >= stats_due:
+                STORE.collect_statistics(STATISTICS_INTERVAL)
+                stats_due = now + STATISTICS_INTERVAL
+            if now >= backup_due:
+                STORE.snapshot(BACKUP_DIR, BACKUP_KEEP)
+                backup_due = now + BACKUP_INTERVAL
+        except Exception as exc:
+            LOG.warning("Обслуживание хранилища: %s", type(exc).__name__)
+        time.sleep(5)
+
+
 def main() -> None:
     logging.basicConfig(
         level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -511,6 +621,7 @@ def main() -> None:
     LOG.info("discovery запущен: сеть=%s, LiteLLM=%s", DOCKER_NETWORK, LITELLM_URL)
 
     reconcile("startup")
+    threading.Thread(target=maintenance_loop, daemon=True).start()
     threading.Thread(target=timer_loop, daemon=True).start()
     event_loop()
 
